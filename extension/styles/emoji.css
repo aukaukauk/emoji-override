@@ -101,15 +101,21 @@ html[data-noto-emoji-enabled] [data-noto-emoji-only] {
    `::before` and `::after`, which can turn up later with a class or under the pointer, and the
    number it gets if it becomes a list item. The mark carries that font as its value.
 
-   `:where()` keeps these rules below every rule the page has for the same pseudo-element.
+   The layer keeps this rule below every rule the page has for the same pseudo-element. This
+   stylesheet comes before the page's own, so its layer is the first and counts for least:
+   less than any layer of the page, and less than the page's rules outside layers, whatever
+   their selectors.
+
    Chrome before 133 does not know `attr()` outside `content`, drops the second declaration and
    goes by the first.
 */
-:where(html[data-noto-emoji-enabled] [data-noto-emoji-only])::before,
-:where(html[data-noto-emoji-enabled] [data-noto-emoji-only])::after,
-:where(html[data-noto-emoji-enabled] [data-noto-emoji-only])::marker {
-  font-family: system-ui, sans-serif;
-  font-family: attr(data-noto-emoji-only type(*), system-ui, sans-serif);
+@layer noto-emoji-override-fallback {
+  html[data-noto-emoji-enabled] [data-noto-emoji-only]::before,
+  html[data-noto-emoji-enabled] [data-noto-emoji-only]::after,
+  html[data-noto-emoji-enabled] [data-noto-emoji-only]::marker {
+    font-family: system-ui, sans-serif;
+    font-family: attr(data-noto-emoji-only type(*), system-ui, sans-serif);
+  }
 }
 
 /*

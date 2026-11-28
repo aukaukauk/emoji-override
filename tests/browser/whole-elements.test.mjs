@@ -390,8 +390,9 @@ describe('elements that hold nothing but emoji', skipWithoutChrome, () => {
   test('what ::before and ::after come to draw later keeps the font the element had', async () => {
     const page = await browser.open({
       head: '<style>p { font: 30px Georgia; } #badge.busy::after { content: " New 3"; } '
-        + '#own.busy::before { content: "x"; font-family: "Courier New"; }</style>',
-      body: `<p id="badge">${E.grin}</p><p id="own">${E.grin}</p>`
+        + '#own.busy::before { content: "x"; font-family: "Courier New"; } '
+        + '@layer utilities { .busy.layered::after { content: " icon"; font-family: "Courier New"; } }</style>',
+      body: `<p id="badge">${E.grin}</p><p id="own">${E.grin}</p><p id="layered" class="layered">${E.grin}</p>`
     });
 
     const result = await page.evaluate(async (mark) => {
@@ -401,6 +402,7 @@ describe('elements that hold nothing but emoji', skipWithoutChrome, () => {
       const marked = [badge.hasAttribute(mark), own.hasAttribute(mark)];
       badge.classList.add('busy');
       own.classList.add('busy');
+      document.getElementById('layered').classList.add('busy');
       return {
         marked,
         // Chrome 133 and later can hand the font on. Before that it is the system's font.
@@ -408,6 +410,7 @@ describe('elements that hold nothing but emoji', skipWithoutChrome, () => {
         value: badge.getAttribute(mark),
         after: getComputedStyle(badge, '::after').fontFamily,
         own: getComputedStyle(own, '::before').fontFamily,
+        layered: getComputedStyle(document.getElementById('layered'), '::after').fontFamily,
         element: /^["']?EmojiOverrideNotoOnly/.test(getComputedStyle(badge).fontFamily)
       };
     }, MARK);
@@ -417,8 +420,9 @@ describe('elements that hold nothing but emoji', skipWithoutChrome, () => {
       typed: result.typed,
       value: 'Georgia',
       after: result.typed ? 'Georgia' : 'system-ui, sans-serif',
-      // A rule of the page for the same pseudo-element is left to decide.
+      // A rule of the page for the same pseudo-element is left to decide, in a layer as well.
       own: '"Courier New"',
+      layered: '"Courier New"',
       element: true
     });
     assert.deepEqual(page.errors, []);
@@ -478,6 +482,36 @@ describe('elements that hold nothing but emoji', skipWithoutChrome, () => {
       labelled: [false, 1, null],
       labelFont: 'Georgia',
       plain: [true, 0, 'Arial']
+    });
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  });
+
+  test('lose the mark when they are moved or copied to where emoji are left alone', async () => {
+    const page = await browser.open({
+      body: `<span id="a">${E.rocket}</span><span id="b">${E.party}</span><span id="c">${E.grin}</span>`
+        + '<code id="code"></code><div id="editor" contenteditable="true"></div>'
+    });
+
+    const result = await page.evaluate(async (mark) => {
+      await __t.settle();
+      const [a, b, c] = ['a', 'b', 'c'].map((id) => document.getElementById(id));
+      const state = (element) => [element.hasAttribute(mark), element.querySelectorAll('.noto-emoji-wrapped').length, element.childNodes.length];
+      const out = { before: [a, b, c].map((element) => element.hasAttribute(mark)) };
+
+      const copy = c.cloneNode(true);
+      document.getElementById('code').append(a);
+      document.getElementById('editor').append(b, copy);
+      await __t.settle();
+      return { ...out, inCode: state(a), inEditor: state(b), copyInEditor: state(copy), source: state(c) };
+    }, MARK);
+
+    assert.deepEqual(result, {
+      before: [true, true, true],
+      inCode: [false, 0, 1],
+      inEditor: [false, 0, 1],
+      copyInEditor: [false, 0, 1],
+      source: [true, 0, 1]
     });
     assert.deepEqual(page.errors, []);
     await page.close();

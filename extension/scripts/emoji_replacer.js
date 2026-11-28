@@ -552,9 +552,11 @@
   // it still holds nothing but emoji; if not, the mark is taken off.
   function stillHolds(element) {
     const text = onlyTextOf(element);
-    if (text !== null && text === held.get(element) && !isEditable(element)) return true;
+    // The page may also have moved it to where emoji are left alone, into a <code> for one.
+    const skipped = isEditable(element) || isSkippedContext(element);
+    if (text !== null && text === held.get(element) && !skipped) return true;
 
-    const parts = text === null || isSkippedContext(element) ? null : splitAtEmoji(text);
+    const parts = text === null || skipped ? null : splitAtEmoji(text);
     if (parts && isOnlyEmoji(parts)) {
       held.set(element, text);
       return true;
@@ -932,7 +934,12 @@
       return null;
     }
 
-    if (isSkippedRoot(root)) return null;
+    if (isSkippedRoot(root)) {
+      // Nothing in it is looked at. A marked element that the page has moved or copied into it,
+      // into an editor for one, is not to keep its mark there.
+      if (wrappedBefore) letGoIn(root);
+      return null;
+    }
 
     const texts = createTreeWalker.call(document, root, NodeFilter.SHOW_TEXT);
     return { root, texts, next: texts.nextNode(), elements: null, index: 0, restarts: 0, moved: false };
