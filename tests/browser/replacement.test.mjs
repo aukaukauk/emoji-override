@@ -167,9 +167,10 @@ describe('emoji replacement', skipWithoutChrome, () => {
       await __t.settle();
       const unreadable = { marker: __t.marker(), active: __t.active(), wrapped: __t.count('#a') };
 
-      // The settings are asked for again after half a second.
+      // The settings are asked for again after 0.5, 2 and 8 seconds. Which of these comes next
+      // depends on how long the page took to get here, so the wait covers all of them.
       window.__chromeStub.failing.read = false;
-      await __t.sleep(700);
+      for (let waited = 0; waited < 11000 && !__t.active(); waited += 50) await __t.sleep(50);
       await __t.settle();
       return { unreadable, readable: { marker: __t.marker(), active: __t.active(), wrapped: __t.count('#a') } };
     });
@@ -193,7 +194,7 @@ describe('emoji replacement', skipWithoutChrome, () => {
       await __t.sleep(100);
       const stillOff = [__t.active(), __t.count('#a')];
       window.__chromeStub.failing.read = false;
-      await __t.sleep(700);
+      for (let waited = 0; waited < 11000 && !__t.active(); waited += 50) await __t.sleep(50);
       await __t.settle();
       return { off, stillOff, onAfterRetry: [__t.active(), __t.count('#a')] };
     });
