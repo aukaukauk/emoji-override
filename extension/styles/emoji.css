@@ -38,6 +38,8 @@
    browser takes the measures of a line from the first font of the list that has a space, so
    here from the system's font that follows, as it would for any text of the page, and a space
    between two emoji is as wide as in that font.
+
+   A document with emoji of both kinds uses two faces. The file is still fetched once.
 */
 @font-face {
   font-family: 'EmojiOverrideNotoOnly';
@@ -92,6 +94,22 @@ html[data-noto-emoji-enabled='windows'] {
 */
 html[data-noto-emoji-enabled] [data-noto-emoji-only] {
   font-family: var(--emoji-override-only-font-family) !important;
+}
+
+/*
+   What such an element draws besides its text keeps the font the element had: the text of
+   `::before` and `::after`, which can turn up later with a class or under the pointer, and the
+   number it gets if it becomes a list item. The mark carries that font as its value.
+
+   `:where()` keeps these rules below every rule the page has for the same pseudo-element.
+   Chrome before 133 does not know `attr()` outside `content`, drops the second declaration and
+   goes by the first.
+*/
+:where(html[data-noto-emoji-enabled] [data-noto-emoji-only])::before,
+:where(html[data-noto-emoji-enabled] [data-noto-emoji-only])::after,
+:where(html[data-noto-emoji-enabled] [data-noto-emoji-only])::marker {
+  font-family: system-ui, sans-serif;
+  font-family: attr(data-noto-emoji-only type(*), system-ui, sans-serif);
 }
 
 /*

@@ -281,4 +281,205 @@ describe('elements that hold nothing but emoji', skipWithoutChrome, () => {
     assert.deepEqual(result, { before: true, editable: false, after: true });
     await page.close();
   });
+  // The rule that gives a marked element the font is one rule among the page's own, and what
+  // the element hands on to others it hands on with the font.
+
+  test('are wrapped instead where an important declaration of the page keeps the font from them', async () => {
+    const page = await browser.open({
+      head: '<style>p, span { font: 40px Georgia; } #byRule { font-family: Georgia !important; }</style>',
+      body: `<span id="inline" style="font-family: Georgia !important">${E.grin}</span><p id="byRule">${E.grin}</p><p id="plain">${E.grin}</p>`
+    });
+
+    const result = await page.evaluate(async ([mark, party]) => {
+      await __t.settle();
+      await __t.fontsReady();
+      const width = (node) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return Math.round(range.getBoundingClientRect().width * 10) / 10;
+      };
+      const look = (id) => {
+        const element = document.getElementById(id);
+        const wrappers = element.querySelectorAll('.noto-emoji-wrapped');
+        return [element.hasAttribute(mark), wrappers.length, /^["']?EmojiOverrideNoto/.test(getComputedStyle(wrappers[0] || element).fontFamily)];
+      };
+      const out = { inline: look('inline'), byRule: look('byRule'), plain: look('plain') };
+      // Drawn with the same font, the same emoji is as wide in all three.
+      out.widths = ['inline', 'byRule', 'plain'].map((id) => width(document.getElementById(id)));
+
+      // The mark is not tried again when the page puts a new text there.
+      let marks = 0;
+      const observer = new MutationObserver((records) => {
+        marks += records.length;
+      });
+      observer.observe(document.body, { subtree: true, attributes: true, attributeFilter: [mark] });
+      document.getElementById('inline').textContent = party;
+      document.getElementById('byRule').textContent = party;
+      await __t.settle();
+      out.again = { inline: look('inline'), byRule: look('byRule'), marks };
+      return out;
+    }, [MARK, E.party]);
+
+    assert.deepEqual(result.inline, [false, 1, true]);
+    assert.deepEqual(result.byRule, [false, 1, true]);
+    assert.deepEqual(result.plain, [true, 0, true]);
+    assert.deepEqual(result.widths, [result.widths[2], result.widths[2], result.widths[2]]);
+    assert.deepEqual(result.again, { inline: [false, 1, true], byRule: [false, 1, true], marks: 0 });
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  });
+
+  test('are wrapped instead where the element has a shadow tree, or is one that may get one', async () => {
+    const init = `(() => {
+      const roots = new WeakMap();
+      window.__closedRoots = roots;
+      window.chrome.dom = { openOrClosedShadowRoot: (element) => roots.get(element) || element.shadowRoot };
+    })();`;
+    const page = await browser.open({ init, head: '<style>body > * { font: 30px Georgia; }</style>', body: '' });
+
+    const result = await page.evaluate(async ([mark, grin]) => {
+      await __t.settle();
+      const tree = '<span id="label">Save Draft</span><slot></slot>';
+      const roots = {};
+      const make = (name, mode) => {
+        const host = document.createElement(name);
+        host.textContent = grin;
+        if (mode) {
+          roots[mode] = host.attachShadow({ mode });
+          roots[mode].innerHTML = tree;
+          if (mode === 'closed') window.__closedRoots.set(host, roots[mode]);
+        }
+        document.body.append(host);
+        return host;
+      };
+      const hosts = { open: make('div', 'open'), closed: make('div', 'closed'), custom: make('my-button'), later: make('div') };
+      await __t.settle();
+
+      const state = (host) => [host.hasAttribute(mark), host.querySelectorAll('.noto-emoji-wrapped').length];
+      const labelFont = (root) => getComputedStyle(root.getElementById('label')).fontFamily;
+      const out = {
+        open: state(hosts.open),
+        closed: state(hosts.closed),
+        custom: state(hosts.custom),
+        later: state(hosts.later),
+        labels: [labelFont(roots.open), labelFont(roots.closed)]
+      };
+
+      // A tree that an element is given later is seen by the next walk that comes by it.
+      const root = hosts.later.attachShadow({ mode: 'open' });
+      root.innerHTML = tree;
+      document.body.append(hosts.later);
+      await __t.settle();
+      out.laterWithTree = state(hosts.later);
+      out.labels.push(labelFont(root));
+      return out;
+    }, [MARK, E.grin]);
+
+    assert.deepEqual(result, {
+      open: [false, 1],
+      closed: [false, 1],
+      custom: [false, 1],
+      later: [true, 0],
+      labels: ['Georgia', 'Georgia', 'Georgia'],
+      laterWithTree: [false, 1]
+    });
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  });
+
+  test('what ::before and ::after come to draw later keeps the font the element had', async () => {
+    const page = await browser.open({
+      head: '<style>p { font: 30px Georgia; } #badge.busy::after { content: " New 3"; } '
+        + '#own.busy::before { content: "x"; font-family: "Courier New"; }</style>',
+      body: `<p id="badge">${E.grin}</p><p id="own">${E.grin}</p>`
+    });
+
+    const result = await page.evaluate(async (mark) => {
+      await __t.settle();
+      const badge = document.getElementById('badge');
+      const own = document.getElementById('own');
+      const marked = [badge.hasAttribute(mark), own.hasAttribute(mark)];
+      badge.classList.add('busy');
+      own.classList.add('busy');
+      return {
+        marked,
+        // Chrome 133 and later can hand the font on. Before that it is the system's font.
+        typed: CSS.supports('font-family', 'attr(data-x type(*), serif)'),
+        value: badge.getAttribute(mark),
+        after: getComputedStyle(badge, '::after').fontFamily,
+        own: getComputedStyle(own, '::before').fontFamily,
+        element: /^["']?EmojiOverrideNotoOnly/.test(getComputedStyle(badge).fontFamily)
+      };
+    }, MARK);
+
+    assert.deepEqual(result, {
+      marked: [true, true],
+      typed: result.typed,
+      value: 'Georgia',
+      after: result.typed ? 'Georgia' : 'system-ui, sans-serif',
+      // A rule of the page for the same pseudo-element is left to decide.
+      own: '"Courier New"',
+      element: true
+    });
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  });
+
+  test('an element that two walks come by in the same turn is wrapped once', async () => {
+    const page = await browser.open({ body: '' });
+
+    const result = await page.evaluate(async (grin) => {
+      await __t.settle();
+      // A list item is not marked. It arrives, and arrives again inside its list.
+      const list = document.createElement('ul');
+      const item = document.createElement('li');
+      item.textContent = grin;
+      document.body.appendChild(item);
+      list.appendChild(item);
+      document.body.appendChild(list);
+      await __t.settle();
+      const on = [item.textContent, item.querySelectorAll('.noto-emoji-wrapped').length];
+
+      await chrome.storage.sync.set({ enabled: false });
+      await __t.settle();
+      return { on, off: [item.textContent, item.querySelectorAll('.noto-emoji-wrapped').length, item.childNodes.length] };
+    }, E.grin);
+
+    assert.deepEqual(result, { on: [E.grin, 1], off: [E.grin, 0, 1] });
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  });
+
+  test('a copy is judged where it lands, and its mark says the font it has there', async () => {
+    const page = await browser.open({
+      head: '<style>body { font-family: Georgia; } .labelled span::after { content: " #2"; } .plain { font-family: Arial; }</style>',
+      body: `<span id="source">${E.party}</span><div id="labelled" class="labelled"></div><div id="plain" class="plain"></div>`
+    });
+
+    const result = await page.evaluate(async (mark) => {
+      await __t.settle();
+      const source = document.getElementById('source');
+      const state = (element) => [element.hasAttribute(mark), element.querySelectorAll('.noto-emoji-wrapped').length, element.getAttribute(mark)];
+      const out = { source: state(source) };
+
+      const labelled = source.cloneNode(true);
+      const plain = source.cloneNode(true);
+      document.getElementById('labelled').append(labelled);
+      document.getElementById('plain').append(plain);
+      await __t.settle();
+      out.labelled = state(labelled);
+      out.labelFont = getComputedStyle(labelled, '::after').fontFamily;
+      out.plain = state(plain);
+      return out;
+    }, MARK);
+
+    assert.deepEqual(result, {
+      source: [true, 0, 'Georgia'],
+      labelled: [false, 1, null],
+      labelFont: 'Georgia',
+      plain: [true, 0, 'Arial']
+    });
+    assert.deepEqual(page.errors, []);
+    await page.close();
+  });
 });

@@ -57,6 +57,7 @@
   // lookup goes through the prototype instead. That holds for everything asked of the document.
   const prototypeGetter = (prototype, name) => Object.getOwnPropertyDescriptor(prototype, name).get;
   const bodyOf = prototypeGetter(Document.prototype, 'body');
+  const rootElementOf = prototypeGetter(Document.prototype, 'documentElement');
   const classListOf = prototypeGetter(Element.prototype, 'classList');
   const parentNodeOf = prototypeGetter(Node.prototype, 'parentNode');
   const nodeTypeOf = prototypeGetter(Node.prototype, 'nodeType');
@@ -145,8 +146,10 @@
   const pendingWraps = new Map();
 
   // Elements that hold nothing but emoji and carry the mark: element -> the text it held when it
-  // was last looked at. And how often the page has taken the mark off an element.
+  // was last looked at. The font each of them had before it was marked, which is the value of
+  // its mark. And how often the page has taken the mark off an element.
   let held = new WeakMap();
+  let authored = new WeakMap();
   let unmarked = new WeakMap();
   // Elements that are about to be marked: [element, its text node, the text, ...]. They are
   // looked at together at the end of a stretch of work, because that takes their computed
@@ -404,6 +407,12 @@
   // The stylesheet's font for such elements has no space character, so the browser takes the
   // measures of the line from the font that follows it, the system's, and draws only the emoji
   // with it.
+  //
+  // What else an element draws takes its font from the element: the number of a list item, the
+  // text of `::before` and `::after`, everything in a shadow tree. An element that has any of
+  // these is wrapped like other text. `::before` and `::after` can also come later, with a class
+  // or under the pointer, and nothing tells of that. So the mark carries the font the element
+  // had, and the stylesheet hands it on to them.
 
   const BLANKS = /^[ \t\n\r\f]*$/;
 
@@ -418,24 +427,34 @@
   // The cheap part of the question whether an element can be given the font as a whole: the
   // text is all there is in it, and the stylesheet reaches it.
   function mayHold(parent, node) {
-    return firstChildOf.call(parent) === node
-      && lastChildOf.call(parent) === node
-      && localNameOf.call(parent) !== 'body'
+    if (firstChildOf.call(parent) !== node || lastChildOf.call(parent) !== node) return false;
+
+    const name = localNameOf.call(parent);
+    // A custom element can be given a shadow tree at any time, and nothing announces it.
+    return name !== 'body'
+      && !name.includes('-')
       && rootNodeOf.call(parent) === document
       && (unmarked.get(parent) || 0) < MARK_LIMIT;
   }
 
-  // The dear part: nothing else in the element is drawn with its font. A list item draws its
-  // number with it, and `::before` and `::after` draw their text with it.
-  function drawsNothingElse(element) {
-    return window.getComputedStyle(element).display !== 'list-item'
-      && window.getComputedStyle(element, '::before').content === 'none'
-      && window.getComputedStyle(element, '::after').content === 'none';
+  // The dear part: nothing else in the element is drawn with its font. Returns the font the
+  // element has, for its mark, or null if the element cannot be given the font as a whole.
+  function fontToHoldWith(element) {
+    if (SHADOW_TAGS.has(localNameOf.call(element)) && (openShadowRootOf.call(element) || closedShadowRootOf(element))) {
+      return null;
+    }
+
+    const style = window.getComputedStyle(element);
+    if (style.display === 'list-item'
+      || window.getComputedStyle(element, '::before').content !== 'none'
+      || window.getComputedStyle(element, '::after').content !== 'none') return null;
+    return style.fontFamily || null;
   }
 
-  function mark(element, text) {
-    setAttribute.call(element, HELD_ATTRIBUTE, '');
+  function mark(element, text, font) {
+    setAttribute.call(element, HELD_ATTRIBUTE, font);
     held.set(element, text);
+    authored.set(element, font);
     // From here on something in the document is ours.
     wrappedBefore = true;
   }
@@ -443,7 +462,15 @@
   // Takes the mark off. What becomes of the element's text is the caller's business.
   function letGoOf(element) {
     held.delete(element);
+    authored.delete(element);
     removeAttribute.call(element, HELD_ATTRIBUTE);
+  }
+
+  // Is the stylesheet's rule for marked elements the one that decides the font of this one? A
+  // declaration of the page that is marked as important and written on the element itself, or
+  // in a rule that counts for more, wins over it, and the emoji would stay as they were.
+  function hasOurFont(element) {
+    return /^["']?EmojiOverrideNotoOnly/.test(window.getComputedStyle(element).fontFamily);
   }
 
   // The text of an element if that text is all there is in it, or null.
@@ -459,26 +486,66 @@
     const waiting = toHold;
     toHold = [];
 
-    // First everything that only reads, then everything that writes.
+    // Reading styles and changing the document take turns as few times as possible: each
+    // change makes the next reading work the styles out again.
+
+    // A mark that is not ours is on a copy that the page has made of a marked element. It
+    // comes off before anything is read: the font it gives is not the font of the copy.
+    for (let index = 0; index < waiting.length; index += 3) {
+      const element = waiting[index];
+      if (!held.has(element) && hasAttribute.call(element, HELD_ATTRIBUTE)) removeAttribute.call(element, HELD_ATTRIBUTE);
+    }
+
+    // Reading. A font: mark the element. False: wrap its text after all. Null: something has
+    // changed since, and whatever changed it has queued the node again.
     const verdicts = [];
+    const seen = new Set();
     for (let index = 0; index < waiting.length; index += 3) {
       const element = waiting[index];
       const node = waiting[index + 1];
-      const unchanged = isActive() && !holding && isConnectedOf.call(element) && !held.has(element)
-        && mayHold(element, node) && node.data === waiting[index + 2];
-      verdicts.push(unchanged ? drawsNothingElse(element) : null);
+      // An element can be queued twice, by two walks that both came by it.
+      const unchanged = !seen.has(element) && isActive() && !holding && isConnectedOf.call(element)
+        && !held.has(element) && mayHold(element, node) && node.data === waiting[index + 2];
+      seen.add(element);
+      verdicts.push(unchanged ? fontToHoldWith(element) || false : null);
     }
 
+    // Changing.
+    const marked = [];
     for (let index = 0; index < waiting.length; index += 3) {
       const verdict = verdicts[index / 3];
       if (verdict) {
-        mark(waiting[index], waiting[index + 2]);
+        mark(waiting[index], waiting[index + 2], verdict);
+        marked.push(index);
       } else if (verdict === false) {
-        const parts = splitAtEmoji(waiting[index + 2]);
-        if (parts) wrapInPieces(waiting[index + 1], waiting[index], waiting[index + 2], parts);
+        wrapAfterAll(waiting[index], waiting[index + 1], waiting[index + 2]);
       }
-      // null: something has changed since. Whatever changed it has queued the node again.
     }
+    if (!marked.length) return;
+
+    // Reading once more: has the mark given each element the font? Not asked while the
+    // stylesheet's rules are off, as they are for a moment when a page has taken the marker
+    // off <html>.
+    const root = rootElementOf.call(document);
+    if (!root || !window.getComputedStyle(root).getPropertyValue('--emoji-override-only-font-family')) return;
+    const overruled = marked.filter((index) => !hasOurFont(waiting[index]));
+
+    // Changing once more, which is rare: where the page's own declaration wins, the text is
+    // wrapped, and the element is not marked again.
+    for (const index of overruled) {
+      const element = waiting[index];
+      letGoOf(element);
+      unmarked.set(element, MARK_LIMIT);
+      wrapAfterAll(element, waiting[index + 1], waiting[index + 2]);
+    }
+  }
+
+  // Wraps the text of an element that was to be marked, if it is still as it was then.
+  function wrapAfterAll(element, node, text) {
+    if (node.data !== text || parentNodeOf.call(node) !== element || wrappedTexts.has(node) || anchorOf.has(node)) return;
+
+    const parts = splitAtEmoji(text);
+    if (parts) wrapInPieces(node, element, text, parts);
   }
 
   // Looks at a marked element again after the page has done something to it. Returns whether
@@ -510,13 +577,10 @@
         continue;
       }
 
-      // A copy. It is taken on if it could have been marked here, and stripped otherwise.
-      const text = onlyTextOf(element);
-      const parts = text === null || isSkippedContext(element) || !mayHold(element, firstChildOf.call(element))
-        ? null
-        : splitAtEmoji(text);
-      if (parts && isOnlyEmoji(parts)) held.set(element, text);
-      else removeAttribute.call(element, HELD_ATTRIBUTE);
+      // A copy that the page has made, mark included. The mark comes off: what it says was
+      // found out about another element, in another place. The walk that led here takes the
+      // copy's text as it takes any other, and marks the copy anew if it can be.
+      removeAttribute.call(element, HELD_ATTRIBUTE);
     }
   }
 
@@ -536,9 +600,10 @@
     const times = (unmarked.get(element) || 0) + 1;
     unmarked.set(element, times);
     if (times < MARK_LIMIT && stillHolds(element)) {
-      setAttribute.call(element, HELD_ATTRIBUTE, '');
+      setAttribute.call(element, HELD_ATTRIBUTE, authored.get(element) || '');
     } else {
       held.delete(element);
+      authored.delete(element);
       scheduleWalk(element);
     }
   }
@@ -759,11 +824,12 @@
   }
 
   // Called for every element of a subtree, so the common case, no shadow root and not a custom
-  // element, has to be cheap. Asking chrome.dom is kept to custom elements, which is where
-  // closed shadow roots are found.
+  // element, has to be cheap. Asking chrome.dom is kept to the elements that can have a closed
+  // shadow root: custom elements, and the few others that `attachShadow()` accepts.
   function lookForShadowRoot(element) {
     const open = openShadowRootOf.call(element);
     if (open) {
+      leaveHostUnmarked(element);
       adoptShadowRoot(open);
       return;
     }
@@ -773,7 +839,10 @@
     if (!name.includes('-')) {
       if (SHADOW_TAGS.has(name) && !classListOf.call(element).contains(CLASS_NAME)) {
         const root = closedShadowRootOf(element);
-        if (root) adoptShadowRoot(root);
+        if (root) {
+          leaveHostUnmarked(element);
+          adoptShadowRoot(root);
+        }
       }
       return;
     }
@@ -790,6 +859,15 @@
       checkHostAt(element, 1);
       scheduleHostCheck();
     }
+  }
+
+  // An element that was marked and has been given a shadow tree since: what is in the tree
+  // would take the font of the mark. Its text is wrapped instead.
+  function leaveHostUnmarked(host) {
+    if (!held.has(host)) return;
+
+    letGoOf(host);
+    scheduleWalk(host);
   }
 
   // Books the next look at a host, for when it will have been known for `age` ticks. It is
@@ -822,10 +900,11 @@
     for (let index = 0; index < hosts.length; index += 2) {
       const host = hosts[index];
       const age = hosts[index + 1];
-      const root = host.isConnected ? openShadowRootOf.call(host) || closedShadowRootOf(host) : null;
+      const connected = isConnectedOf.call(host);
+      const root = connected ? openShadowRootOf.call(host) || closedShadowRootOf(host) : null;
 
       if (root) adoptShadowRoot(root);
-      if (root || !host.isConnected || age >= HOST_CHECK_TICKS) {
+      if (root || !connected || age >= HOST_CHECK_TICKS) {
         // Forgotten. If it comes back into the document, the walk that finds it starts anew.
         waitingHosts.delete(host);
       } else {
@@ -1246,7 +1325,8 @@
         const wrapped = wrappedTexts.get(node);
         if (wrapped) {
           pageWroteAnchor(node, wrapped, taken);
-        } else {
+        } else if (!held.has(parentNodeOf.call(node))) {
+          // (The text of an element that is still marked was looked at above, and is done.)
           pageWroteText(node, before, added);
         }
       }
@@ -1411,6 +1491,7 @@
     shadowRoots.clear();
     detachedRoots.clear();
     held = new WeakMap();
+    authored = new WeakMap();
     unmarked = new WeakMap();
     observedRoots = new WeakSet();
     missedRoots = new WeakSet();
