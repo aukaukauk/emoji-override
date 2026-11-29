@@ -40,6 +40,9 @@ const HELPERS = `window.__t = {
   async settle() {
     await this.idle();
     await this.idle();
+    // On a page with a lot of emoji the work is spread over frames.
+    const busy = () => Boolean(window.__notoEmojiOverride && window.__notoEmojiOverride.busy && window.__notoEmojiOverride.busy());
+    for (let waited = 0; waited < 20000 && busy(); waited += 20) await this.sleep(20);
     await this.sleep(40);
   },
   async fontsReady() {

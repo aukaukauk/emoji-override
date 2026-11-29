@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { E, skipWithoutChrome, useBrowser } from './support/harness.mjs';
 
 // The work is cut into slices so that a large page stays responsive. Here the test decides
-// when a slice may run, and each one is told that its time is up as soon as it asks.
+// when a slice may run, and each one is told that its time is up as soon as it asks, which it
+// does after every text it has wrapped.
 describe('large pages', skipWithoutChrome, () => {
   const browser = useBrowser();
 
@@ -18,6 +19,17 @@ describe('large pages', skipWithoutChrome, () => {
           done += 1;
         }
         return done;
+      },
+      // Runs the next slice. After a slice that changed as much as one frame may take, the
+      // next one is only asked for once a frame has begun, so that is waited for. Says
+      // whether a slice ran.
+      async next() {
+        if (this.run()) return true;
+        for (let frames = 0; frames < 30 && window.__notoEmojiOverride.busy(); frames += 1) {
+          await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+          if (this.run()) return true;
+        }
+        return false;
       }
     };
   })();`;
@@ -31,7 +43,7 @@ describe('large pages', skipWithoutChrome, () => {
       const main = document.getElementById('main');
       const counts = [];
       let slices = 0;
-      while (window.__slices.run() && slices < 500) {
+      while (await window.__slices.next() && slices < 5000) {
         slices += 1;
         if (slices <= 3) counts.push(__t.count(main));
         // Lets the extension's observer run, as it would between idle periods.
@@ -64,7 +76,7 @@ describe('large pages', skipWithoutChrome, () => {
       for (const paragraph of removed) paragraph.remove();
 
       let slices = 1;
-      while (window.__slices.run() && slices < 500) {
+      while (await window.__slices.next() && slices < 5000) {
         slices += 1;
         await __t.sleep(0);
       }
@@ -90,7 +102,7 @@ describe('large pages', skipWithoutChrome, () => {
       await __t.sleep(0);
 
       let slices = 0;
-      while (window.__slices.run() && slices < 500) {
+      while (await window.__slices.next() && slices < 5000) {
         slices += 1;
         await __t.sleep(0);
       }
@@ -116,7 +128,7 @@ describe('large pages', skipWithoutChrome, () => {
 
       const run = async (until = () => false) => {
         let slices = 0;
-        while (!until() && window.__slices.run() && slices < 500) {
+        while (!until() && await window.__slices.next() && slices < 5000) {
           slices += 1;
           await __t.sleep(0);
         }
