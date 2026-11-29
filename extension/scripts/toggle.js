@@ -99,7 +99,9 @@
   }
 
   function setActive(shouldEnable) {
-    const changed = shouldEnable !== state.active;
+    // Off while the page is still being given its text back changes nothing, unless that is
+    // now to be done at once: then the replacer has to hear of it.
+    const changed = shouldEnable !== state.active || (!shouldEnable && state.abrupt && state.leaving);
     state.active = shouldEnable;
     if (shouldEnable) syncMarker();
 

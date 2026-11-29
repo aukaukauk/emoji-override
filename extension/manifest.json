@@ -28,6 +28,7 @@
                 "scripts/emoji_detect.js",
                 "scripts/write_habits.js",
                 "scripts/hydration.js",
+                "scripts/pacing.js",
                 "scripts/emoji_replacer.js"
             ],
             "css": [

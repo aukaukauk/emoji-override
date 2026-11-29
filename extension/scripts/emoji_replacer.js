@@ -1,7 +1,7 @@
 (() => {
   // Published by the scripts that run before this one in the same isolated world.
-  const { state, emoji, habits, hydration } = globalThis.__notoEmojiOverride || {};
-  if (!state || !emoji || !habits || !hydration) return;
+  const { state, emoji, habits, hydration, pace: pacing } = globalThis.__notoEmojiOverride || {};
+  if (!state || !emoji || !habits || !hydration || !pacing) return;
 
   const { hasEmojiCandidate, splitAtEmoji } = emoji;
 
@@ -103,26 +103,28 @@
   // apart or put together again is told to the programs that follow the page through the
   // accessibility interface. On some systems either takes a third of a millisecond or more for
   // one emoji, and thousands of them in one go stop the page, or the whole browser, for
-  // seconds. So no more than this is changed between two frames, however much there is to do.
+  // seconds. So only so much is changed at a time, however much there is to do.
   //
-  // Elements that are marked or let go: as many as the browser gets done in good time. The
-  // number starts low, is doubled after a frame that was drawn quickly and halved after one
-  // that took too long. Too long is FRAME_SLOW_MS, or twice what the quickest frame so far
-  // took if that is more: on a page or a machine where every frame is slow, whatever is
-  // changed in it, smaller steps would not make the frames any shorter, only more of them.
-  const MARKS_PER_FRAME = 32;
-  const MARKS_PER_FRAME_MIN = 16;
-  const MARKS_PER_FRAME_MAX = 4096;
-  const FRAME_SLOW_MS = 24;
-  // Texts that are taken apart or put together again. What these cost is paid outside the
-  // page, where it cannot be measured from here, so the number is fixed.
-  const TEXTS_PER_FRAME = 100;
-  // Counting starts anew after this long without a frame having been waited for: one has
-  // been drawn by then.
+  // Elements that are marked or let go: so many between two frames, as many as the browser
+  // gets drawn in good time. pacing.js finds that number out from how long the frames take.
+  //
+  // Texts that are taken apart or put together again: so many in a second, and no more than
+  // TEXTS_AT_ONCE in one go. What these cost is paid outside the page, where it cannot be
+  // measured from here, and the browser passes the changes on in portions of its own making,
+  // a few times a second. So the number goes by the clock and not by the frame: a screen that
+  // is drawn 240 times a second is not to bring four times as many as one that is drawn 60
+  // times.
+  const TEXTS_AT_ONCE = 100;
+  const TEXTS_PER_SECOND = 6000;
+  // The count of marks starts anew after this long without a frame having been waited for:
+  // one has been drawn by then.
   const STRETCH_MS = 50;
   // A document that draws no frame within this time is not being shown (a tab in the
   // background, a frame out of sight). Nothing can be held up there, so nothing is counted.
+  // A timer that fires this much too late says something else: the page was busy, and the
+  // frame may be the next thing it gets to. It is then given a little longer, once.
   const NO_FRAME_MS = 250;
+  const LATE_MS = 50;
   const WALK_RESTART_LIMIT = 3;
 
   // A custom element may get its shadow root long after it entered the page, and nothing
@@ -174,7 +176,8 @@
 
   // Elements that hold nothing but emoji and carry the mark: element -> the text it held when it
   // was last looked at. The font each of them had before it was marked, which is the value of
-  // its mark. And how often the page has taken the mark off an element.
+  // its mark. And how often the page has taken the mark off an element, or MARK_LIMIT for one
+  // that turned out not to be fit for a mark.
   let held = new WeakMap();
   let authored = new WeakMap();
   let unmarked = new WeakMap();
@@ -217,17 +220,31 @@
   // Switched off, and still giving the page its text back: what is left to give back, and how
   // far that has got.
   let leaving = null;
-  // How much may still be changed before the next frame, and what the count goes by.
-  let marksPerFrame = MARKS_PER_FRAME;
-  let marksLeft = MARKS_PER_FRAME;
-  let textsLeft = TEXTS_PER_FRAME;
-  let stretchAt = 0;
+  // How much may still be changed for now, and what the counts go by: for marks the frames,
+  // for texts the clock.
+  const pace = pacing.createPace();
+  let marksLeft = pace.size;
+  let marksChanged = 0;
+  let marksTook = 0;
+  let stretchAt = -Infinity;
+  let textsLeft = TEXTS_AT_ONCE;
+  let textsAt = 0;
+  // The frame that is waited for: when it began, and how many marks had been changed before
+  // it, and how long that took here, if it is one that says how long that many take.
   let frameAt = 0;
   let frameAwaited = false;
-  let frameMeasured = false;
-  let quickestFrame = Infinity;
+  let frameCount = 0;
+  let frameWork = 0;
   let framesSeen = true;
-  let sliceEndedAt = 0;
+  let framesWatched = false;
+  // A slice is running. And the number of the slice that has been asked for: one that was
+  // asked for under an earlier number has been called off.
+  let inSlice = false;
+  let flushId = 0;
+  // Whether a text that the page has written to may be wrapped at once, and until when (see
+  // wrapOutOfTurn).
+  let outOfTurn = true;
+  let outOfTurnUntil = 0;
   let walkQueue = [];
   let walkIndex = 0;
   let currentWalk = null;
@@ -501,6 +518,7 @@
     setAttribute.call(element, HELD_ATTRIBUTE, font);
     held.set(element, text);
     authored.set(element, font);
+    marksChanged += 1;
     // From here on something in the document is ours.
     wrappedBefore = true;
   }
@@ -529,8 +547,17 @@
   function holdWaiting() {
     if (!toHold.length) return;
 
-    const waiting = toHold;
-    toHold = [];
+    const began = performance.now();
+    try {
+      holdThese(toHold.splice(0));
+    } finally {
+      // Reading the styles of that many elements takes its time as well, and it is time the
+      // page does not get.
+      marksTook += performance.now() - began;
+    }
+  }
+
+  function holdThese(waiting) {
 
     // Reading styles and changing the document take turns as few times as possible: each
     // change makes the next reading work the styles out again.
@@ -564,7 +591,7 @@
         mark(waiting[index], waiting[index + 2], verdict);
         marked.push(index);
       } else if (verdict === false) {
-        wrapAfterAll(waiting[index], waiting[index + 1], waiting[index + 2]);
+        wrapInstead(waiting[index], waiting[index + 1], waiting[index + 2]);
       }
     }
     if (!marked.length) return;
@@ -581,9 +608,18 @@
     for (const index of overruled) {
       const element = waiting[index];
       letGoOf(element);
-      unmarked.set(element, MARK_LIMIT);
-      wrapAfterAll(element, waiting[index + 1], waiting[index + 2]);
+      wrapInstead(element, waiting[index + 1], waiting[index + 2]);
     }
+  }
+
+  // Wraps the text of an element that cannot be marked after all. A page can have thousands of
+  // these, list items for one, and they were counted as marks. So once enough texts have been
+  // changed for now, the text takes its turn in the queue like any other, and the element is
+  // not looked at for a mark again.
+  function wrapInstead(element, node, text) {
+    unmarked.set(element, MARK_LIMIT);
+    if (textsLeft >= 1) wrapAfterAll(element, node, text);
+    else scheduleWalk(node);
   }
 
   // Wraps the text of an element that was to be marked, if it is still as it was then.
@@ -642,6 +678,13 @@
       return;
     }
     if (hasAttribute.call(element, HELD_ATTRIBUTE)) return;
+
+    if (leaving) {
+      // The mark was to come off anyway.
+      held.delete(element);
+      authored.delete(element);
+      return;
+    }
 
     // A page that brings its elements in line with what its server sent takes off what it does
     // not know. The mark goes back on, but not for ever: then the text is wrapped instead.
@@ -799,7 +842,9 @@
   }
 
   function observeRoot(root) {
-    if (!isActive() || !root || observedRoots.has(root)) return;
+    // Also while the page is being given its text back: what it takes out of the document in
+    // that time is followed like the rest, until its turn has come.
+    if ((!isActive() && !leaving) || !root || observedRoots.has(root)) return;
 
     observer.observe(root, {
       childList: true,
@@ -1059,45 +1104,49 @@
     return framesSeen && visibilityOf.call(document) === 'visible';
   }
 
-  // Sets the counts for a slice of work that is about to begin.
-  function beginStretch(deadline) {
-    const now = performance.now();
-
-    if (frameAwaited) {
-      frameAwaited = false;
-      // From the start of the frame to the first idle moment after it: that is how long the
-      // browser took over what the last slice changed. (A slice that was called because no
-      // idle moment came says nothing about that.)
-      if (frameMeasured && !(deadline && deadline.didTimeout)) {
-        const took = now - frameAt;
-        quickestFrame = Math.min(quickestFrame, took);
-        const tooLong = Math.max(FRAME_SLOW_MS, 2 * quickestFrame);
-        if (took > tooLong) marksPerFrame = Math.max(MARKS_PER_FRAME_MIN, marksPerFrame / 2);
-        else if (took < 0.75 * tooLong) marksPerFrame = Math.min(MARKS_PER_FRAME_MAX, marksPerFrame * 2);
-      }
-    } else if (now - stretchAt < STRETCH_MS && isPaced()) {
-      // No frame was waited for since the last slice, and none may have been drawn: the
-      // counts go on.
+  // Brings the counts up to date. `drawn` says that a frame has been drawn since the marks
+  // were last counted.
+  function topUp(drawn) {
+    if (!isPaced()) {
+      marksLeft = Infinity;
+      textsLeft = Infinity;
       return;
     }
 
-    stretchAt = now;
-    if (isPaced()) {
-      marksLeft = marksPerFrame;
-      textsLeft = TEXTS_PER_FRAME;
-    } else {
-      marksLeft = Infinity;
-      textsLeft = Infinity;
+    const now = performance.now();
+    textsLeft = textsLeft === Infinity
+      ? TEXTS_AT_ONCE
+      : Math.min(TEXTS_AT_ONCE, textsLeft + (now - textsAt) * TEXTS_PER_SECOND / 1000);
+    textsAt = now;
+
+    // Without a frame having been waited for, none may have been drawn either: the count of
+    // marks goes on, for a while.
+    if (drawn || marksLeft === Infinity || now - stretchAt >= STRETCH_MS) {
+      stretchAt = now;
+      marksLeft = pace.size;
+      marksChanged = 0;
+      marksTook = 0;
     }
   }
 
-  const isSpent = () => marksLeft <= 0 || textsLeft <= 0;
+  // Sets the counts for a slice of work that is about to begin.
+  function beginStretch() {
+    const drawn = frameAwaited;
+    frameAwaited = false;
+    // From the start of the frame to the first idle moment after it: that is how long the
+    // browser took over what was changed before it. An idle moment that did not come in half
+    // a second counts as that long. What changing them took here comes on top.
+    if (drawn && frameCount) pace.measured(frameCount, frameWork + performance.now() - frameAt);
+    topUp(drawn);
+  }
+
+  const isSpent = () => marksLeft <= 0 || textsLeft < 1;
 
   function flushQueue(deadline) {
     scheduled = false;
+    beginStretch();
 
     if (leaving) {
-      beginStretch(deadline);
       leaveSome(deadline);
       return;
     }
@@ -1107,25 +1156,35 @@
       return;
     }
 
-    beginStretch(deadline);
+    // Enough has been changed for now, outside the slices or by a slice that came before the
+    // frame did.
+    if (isSpent()) {
+      scheduleFlush();
+      return;
+    }
 
     // Called once for each node or queued root that has been dealt with. It reads the clock
     // only now and then, because on a large page that alone would take longer than the work.
+    // And after every text that was taken apart: that is the work, and on a slow machine a
+    // few of those fill the slice.
     const started = performance.now();
     let steps = 0;
+    let texts = textsLeft;
     let late = false;
     const timeIsUp = () => {
       steps += 1;
-      if (!late && steps % NODES_PER_CHECK === 0) {
+      if (!late && (steps % NODES_PER_CHECK === 0 || textsLeft !== texts)) {
+        texts = textsLeft;
         late = deadline && !deadline.didTimeout
           ? deadline.timeRemaining() <= 1
           : performance.now() - started >= SLICE_MS;
       }
-      // Enough has been changed for one frame.
+      // Enough has been changed for now.
       if (isSpent()) late = true;
       return late;
     };
 
+    inSlice = true;
     try {
       do {
         let walk = currentWalk;
@@ -1156,9 +1215,13 @@
         }
       } while (!timeIsUp());
     } finally {
-      settle();
-      sliceEndedAt = performance.now();
-      if (currentWalk || walkIndex < walkQueue.length || pendingRoots.size) scheduleFlush();
+      try {
+        settle();
+      } finally {
+        inSlice = false;
+      }
+      if (currentWalk || walkIndex < walkQueue.length || pendingRoots.size) scheduleFlush(true);
+      else outOfTurn = true;
     }
   }
 
@@ -1168,6 +1231,7 @@
   }
 
   function forgetWalks() {
+    outOfTurn = true;
     toHold = [];
     pendingRoots.clear();
     covered.clear();
@@ -1188,37 +1252,82 @@
     }
   }
 
-  function scheduleFlush() {
-    if (scheduled) return;
+  // Asks for the next slice. `sliced` says that a slice has just ended: what it changed is
+  // what the next frame draws.
+  function scheduleFlush(sliced) {
+    // A slice that is running asks for the next one itself, when it knows what it has changed.
+    if (scheduled || inSlice) return;
     scheduled = true;
 
+    const id = flushId;
+    const run = (deadline) => {
+      if (id === flushId) flushQueue(deadline);
+    };
+
     if (!isSpent() || !isPaced()) {
-      requestIdle(flushQueue, { timeout: 500 });
+      watchForFrames();
+      requestIdle(run, { timeout: 500 });
       return;
     }
 
-    // Enough was changed for one frame. The next slice comes when that frame has been drawn:
-    // at the first idle moment after its start. How long the browser takes over the frame says
-    // how many marks it can take, if the slice that has just ended spent them all.
-    const measured = marksLeft <= 0 && performance.now() - sliceEndedAt < 4;
+    // Enough was changed for now. The next slice comes when a frame has been drawn: at the
+    // first idle moment after its start. How long the browser takes over the frame says how
+    // many marks it can take, if the slice that has just ended spent them all, and on marks:
+    // an element that was to be marked and had its text wrapped instead says nothing here.
+    const count = sliced && marksLeft <= 0 && marksChanged * 2 >= pace.size ? marksChanged : 0;
+    const work = marksTook;
     let waiting = true;
-    const timer = window.setTimeout(() => {
-      if (!waiting) return;
+    let patient = true;
+    let due = performance.now() + NO_FRAME_MS;
+
+    const noFrame = () => {
+      if (!waiting || id !== flushId) return;
+
+      if (patient && performance.now() - due > LATE_MS) {
+        patient = false;
+        due = performance.now() + LATE_MS;
+        window.setTimeout(noFrame, LATE_MS);
+        return;
+      }
+
       waiting = false;
-      // No frame: the document is not being drawn. The count is dropped until it is again.
-      framesSeen = false;
-      requestIdle(flushQueue, { timeout: 500 });
-    }, NO_FRAME_MS);
+      // The document is not being drawn although it is not hidden. The counts are dropped
+      // until it is again. (One that has been hidden in the meantime is not counted anyway.)
+      if (visibilityOf.call(document) === 'visible') framesSeen = false;
+      requestIdle(run, { timeout: 500 });
+    };
+    const timer = window.setTimeout(noFrame, NO_FRAME_MS);
 
     window.requestAnimationFrame(() => {
       framesSeen = true;
       if (!waiting) return;
       waiting = false;
       window.clearTimeout(timer);
+      if (id !== flushId) return;
+
       frameAt = performance.now();
       frameAwaited = true;
-      frameMeasured = measured;
-      requestIdle(flushQueue, { timeout: 500 });
+      frameCount = count;
+      frameWork = work;
+      requestIdle(run, { timeout: 500 });
+    });
+  }
+
+  // Calls off the slice that has been asked for, and the frame it may be waiting for.
+  function cancelFlush() {
+    flushId += 1;
+    scheduled = false;
+    frameAwaited = false;
+  }
+
+  // A document that drew no frames is asked for one, to find out when it draws them again.
+  function watchForFrames() {
+    if (framesSeen || framesWatched) return;
+
+    framesWatched = true;
+    window.requestAnimationFrame(() => {
+      framesWatched = false;
+      framesSeen = true;
     });
   }
 
@@ -1239,11 +1348,11 @@
       pendingWraps.delete(node);
     }
 
-    if (when === 'never' || !hasEmojiCandidate(node.data)) return;
+    if (when === 'never' || !isActive() || !hasEmojiCandidate(node.data)) return;
 
     const delay = habits.WAIT_MS[when];
     if (!delay) {
-      wrap(node);
+      wrapOutOfTurn(node);
       return;
     }
 
@@ -1252,11 +1361,34 @@
       if (!isActive()) return;
 
       try {
-        wrap(node);
+        beginOutOfTurn();
+        wrapOutOfTurn(node);
       } finally {
         settle();
       }
     }, delay));
+  }
+
+  // Wraps a text outside the slices, so that a page which sets a text anew finds it wrapped by
+  // the time it is drawn. Unless enough has been changed for now, as when a page writes to
+  // thousands of its texts in one go: then the text takes its turn in the queue.
+  //
+  // The caller says how much may be done at once, for all the texts it has (see
+  // beginOutOfTurn): counted anew for each of them, the clock would let texts through for as
+  // long as the work lasts.
+  function wrapOutOfTurn(node) {
+    // Once one of them has had to wait, those that come after it wait as well, until the
+    // queue is empty.
+    if (isSpent() || (textsLeft !== Infinity && performance.now() > outOfTurnUntil)) outOfTurn = false;
+    if (outOfTurn) wrap(node);
+    else scheduleWalk(node);
+  }
+
+  // Before texts are wrapped outside the slices: the counts are brought up to date, and the
+  // work gets the time of one slice.
+  function beginOutOfTurn() {
+    topUp(false);
+    outOfTurnUntil = performance.now() + SLICE_MS;
   }
 
   // Was this node, or something around it, put into the document by the changes at hand?
@@ -1464,6 +1596,7 @@
       // Also in an element that is out of the document. Nothing is wrapped there, but pieces
       // that show an old text have to go, and a write says the same about its script as it
       // does anywhere else.
+      if (written.size) beginOutOfTurn();
       for (const [node, before] of written) {
         const wrapped = wrappedTexts.get(node);
         if (wrapped) {
@@ -1582,9 +1715,9 @@
     if (leaving) {
       // Switched on again before everything was given back. What was is wrapped anew by a
       // walk, and the shadow roots it knows already are not new to it.
+      cancelFlush();
       leaving = null;
-      marksPerFrame = MARKS_PER_FRAME;
-      quickestFrame = Infinity;
+      pace.reset();
       state.left();
       for (const reference of shadowRoots) {
         const root = reference.deref();
@@ -1606,6 +1739,7 @@
     cancelStartRetry();
     startRetries = 0;
     observerActive = true;
+    pace.reset();
     // Observe the document rather than the current <body>: pages swap the body element
     // (Turbo-style navigation) or even the root element (document.open), and the replacement
     // then simply arrives as an added node.
@@ -1645,11 +1779,22 @@
   }
 
   // Switched off means off: the page gets its text nodes back as they were, and the marks come
-  // off. On a page with thousands of emoji that is not done in one go (see MARKS_PER_FRAME):
-  // the stylesheet stays on, and the page is followed as before, until the last of it is done.
+  // off. On a page with thousands of emoji that is not done in one go: the stylesheet stays on,
+  // and the page is followed as before, until the last of it is done.
   function stop() {
-    if (leaving) return;
+    if (leaving) {
+      // Already at it. Unless it is not to take any time now: then the rest is done at once.
+      if (state.abrupt) {
+        cancelFlush();
+        marksLeft = Infinity;
+        textsLeft = Infinity;
+        leaveSome(null);
+      }
+      return;
+    }
+
     stopWrapping();
+    cancelFlush();
 
     if (!observerActive) {
       stopFollowing();
@@ -1665,10 +1810,7 @@
     leaving = { ours, index: 0 };
     // What marking has shown the browser to take says nothing here: giving an element the
     // page's font back can cost many times what giving it ours did.
-    marksPerFrame = MARKS_PER_FRAME;
-    quickestFrame = Infinity;
-    stretchAt = 0;
-    frameAwaited = false;
+    pace.reset();
     if (state.abrupt || !isPaced()) {
       marksLeft = Infinity;
       textsLeft = Infinity;
@@ -1677,12 +1819,14 @@
     }
 
     state.leaving = true;
-    beginStretch(null);
-    // The first part at once: on most pages that is all of it.
+    // The first part at once, with a count of marks that starts anew: on most pages that is
+    // all of it.
+    stretchAt = -Infinity;
+    topUp(false);
     leaveSome(null);
   }
 
-  // Gives back as much as one frame allows.
+  // Gives back as much as may be changed for now.
   function leaveSome(deadline) {
     const { ours } = leaving;
     const started = performance.now();
@@ -1693,18 +1837,22 @@
         const element = ours[leaving.index];
         leaving.index += 1;
 
+        let restored = false;
         if (hasAttribute.call(element, HELD_ATTRIBUTE)) {
           letGoOf(element);
           marksLeft -= 1;
+          marksChanged += 1;
         } else {
           const anchor = anchorOf.get(element);
           if (anchor && wrappedTexts.has(anchor)) {
             restore(anchor);
             textsLeft -= 1;
+            restored = true;
           }
         }
 
-        if (!unhurried && leaving.index % NODES_PER_CHECK === 0) {
+        // The clock is read now and then, and after every text that was put together again.
+        if (!unhurried && (restored || leaving.index % NODES_PER_CHECK === 0)) {
           const late = deadline && !deadline.didTimeout
             ? deadline.timeRemaining() <= 1
             : performance.now() - started >= SLICE_MS;
@@ -1712,12 +1860,12 @@
         }
       }
     } finally {
+      marksTook += performance.now() - started;
       settle();
-      sliceEndedAt = performance.now();
     }
 
     if (leaving.index < ours.length) {
-      scheduleFlush();
+      scheduleFlush(true);
       return;
     }
 
@@ -1729,7 +1877,7 @@
   // The page is the page's again: nothing in it is followed any more.
   function stopFollowing() {
     observer.disconnect();
-    scheduled = false;
+    cancelFlush();
 
     shadowRoots.clear();
     detachedRoots.clear();
