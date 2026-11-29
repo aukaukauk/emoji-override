@@ -106,14 +106,26 @@ describe('markup that a framework takes over', skipWithoutChrome, () => {
   });
 
   test('of a framework that cannot be seen is wrapped once the scripts have run and the page is at rest', async () => {
-    const result = await open(
-      `<main><!--[--><p id="a">Hello ${E.grin}</p><!--]--></main><script src="/delay/600" async></script>`,
-      `setTimeout(() => look('whileTheScriptLoads'), 400);
-      setTimeout(() => look('afterIt'), 1250);`,
-      { settle: 800 }
-    );
+    const opened = await browser.open({
+      body: page(
+        `<main><!--[--><p id="a">Hello ${E.grin}</p><!--]--></main><script src="/delay/600" async></script>`,
+        `document.querySelector('script[src^="/delay"]').addEventListener('load', () => look('whenTheScriptHasRun'));`
+      )
+    });
 
-    assert.deepEqual(result, { whileTheScriptLoads: 0, afterIt: 1, inTheEnd: 1 });
+    // How soon the page comes to rest depends on the machine, so the text is waited for. Not
+    // for as long as the time after which it would be wrapped whatever the page does.
+    const result = await opened.evaluate(async () => {
+      const limit = window.__notoEmojiOverride.hydration.LIMIT_MS - 2000;
+      for (let waited = 0; waited < limit && !window.wrapped(); waited += 20) await __t.sleep(20);
+      const inTime = window.wrapped();
+      await __t.settle();
+      return { ...window.seen, inTime, inTheEnd: window.wrapped() };
+    });
+
+    assert.deepEqual(result, { whenTheScriptHasRun: 0, inTime: 1, inTheEnd: 1 });
+    assert.deepEqual(opened.errors, []);
+    await opened.close();
   });
 
   test('that React never comes for is wrapped a while after loading', async () => {
