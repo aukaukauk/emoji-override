@@ -24,10 +24,22 @@
   // Whether emoji replacement is on for this document. emoji_replacer.js runs after this file in
   // the same isolated world and takes the state from here, where page scripts cannot reach it.
   // The attribute on <html> is only an output: it switches the stylesheet on.
+  //
+  // Switching off is not done at once on a page with a lot of emoji: emoji_replacer.js gives
+  // the page its text back a part at a time, so that the page does not stop for it. While it
+  // does, it keeps `leaving` set, and the stylesheet stays on for what has not been given back
+  // yet. `abrupt` asks it not to take that time.
   const state = {
     active: false,
+    leaving: false,
+    abrupt: false,
     subscribe(listener) {
       listeners.add(listener);
+    },
+    // The replacer has given everything back.
+    left() {
+      state.leaving = false;
+      syncMarker();
     }
   };
   shared.state = state;
@@ -63,7 +75,7 @@
   let restoreTimes = [];
   let abandoned = false;
 
-  const wantedMarker = () => (state.active ? markerValue : null);
+  const wantedMarker = () => (state.active || state.leaving ? markerValue : null);
 
   function syncMarker() {
     const root = rootOf.call(document);
@@ -89,13 +101,16 @@
   function setActive(shouldEnable) {
     const changed = shouldEnable !== state.active;
     state.active = shouldEnable;
-    syncMarker();
+    if (shouldEnable) syncMarker();
 
     if (changed) {
       for (const listener of listeners) {
         listener(shouldEnable);
       }
     }
+
+    // After the listeners when switching off: one of them may have asked for time.
+    if (!shouldEnable) syncMarker();
   }
 
   // Pages rewrite <html> attributes wholesale (theme switches, client-side navigation) or replace
@@ -112,7 +127,13 @@
 
     if (restoreTimes.length > RESTORE_LIMIT) {
       // The marker is taken off one last time. What the page writes there after that is its own.
-      setActive(false);
+      // Without the marker the stylesheet is off, so there is nothing to take time over.
+      state.abrupt = true;
+      try {
+        setActive(false);
+      } finally {
+        state.abrupt = false;
+      }
       abandoned = true;
       return;
     }

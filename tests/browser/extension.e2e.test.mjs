@@ -61,7 +61,7 @@ describe('the installed extension', skipWithoutChrome, () => {
       modules: Object.keys(globalThis.__notoEmojiOverride).sort(),
       host: location.hostname
     }));
-    assert.deepEqual(isolated, { active: true, modules: ['emoji', 'habits', 'hydration', 'settings', 'state'], host: '127.0.0.1' });
+    assert.deepEqual(isolated, { active: true, modules: ['busy', 'emoji', 'habits', 'hydration', 'settings', 'state'], host: '127.0.0.1' });
 
     await inExtension(() => chrome.storage.sync.set({ enabled: false }));
     assert.equal(await marker(), false, 'global switch off');
